@@ -21,7 +21,7 @@ def get_benefit(query, indexes, replica):
     for statement in query.split(';'):
         if 'create view' in statement or 'drop view' in statement:
             cur.execute(statement)
-        elif 'select' in statement:
+        elif 'select' in statement or 'insert' in statement or 'update' in statement:
             cur.execute('EXPLAIN (FORMAT JSON) %s' % statement)
             if after_timing := cur.fetchone()[0][0]['Plan']['Total Cost']:
                 cost += int(after_timing)
