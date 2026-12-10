@@ -63,8 +63,64 @@ def omega(Q, U, I, c, f, n_replicas):
     return cost
 
 
+# ---------------------------------------------------------------------------
+# First-order (pairwise) index interactions
+#
+# Sign convention (matches `benefits`, i.e. benefit = cost(empty) - cost(S)):
+#   interactions[(i, j)][q] = B_q({i,j}) - B_q({i}) - B_q({j}),   i < j
+# which is the NEGATIVE of the cost-space coefficient
+#   w_ij^q = cost(q,{i,j}) - cost(q,{i}) - cost(q,{j}) + cost(q,{}).
+# So u > 0 means synergy and u < 0 means redundancy/overlap. The load of
+# query/update q on a replica is
+#   c_q - sum_i v_i^q x_i - sum_{i<j} u_ij^q x_i x_j
+# and the product x_i x_j is replaced by an auxiliary binary y_ij^r, tied to
+# the product by a Rosenberg penalty, so the model stays quadratic in
+# (y, t) and the existing squaring/quadratisation pipeline is unchanged.
+# ---------------------------------------------------------------------------
+
+def y_var(i, j, r):
+    """Name of the auxiliary variable standing for x_i^r * x_j^r."""
+    return f'y-i{i}-j{j}-r{r}'
+
+
+def interaction_pairs(interactions):
+    """Sorted (i, j) pairs (i < j) that carry a non-zero interaction."""
+    pairs = []
+    for (i, j), per_template in (interactions or {}).items():
+        if i >= j:
+            raise ValueError(f'interaction keys must satisfy i < j, got {(i, j)}')
+        if any(per_template):
+            pairs.append((i, j))
+    return sorted(pairs)
+
+
+def pair_gain_bound(per_template, Q, U, f, divisor):
+    """Largest possible change in one replica's load caused by mis-setting y_ij."""
+    return (sum(f[q] * abs(per_template[q]) for q in Q) / divisor
+            + sum(f[u] * abs(per_template[u]) for u in U))
+
+
+def make_interaction_penalty(pair_lambdas, n_replicas):
+    """
+    Rosenberg penalty lam * (x_i x_j - 2 y x_i - 2 y x_j + 3 y) for every
+    replica and every interacting pair. It is 0 iff y = x_i x_j and >= lam
+    otherwise.
+    """
+    model = BinaryQuadraticModel('BINARY')
+    for r in range(n_replicas):
+        for (i, j), lam in pair_lambdas.items():
+            y = y_var(i, j, r)
+            xi, xj = f'x-i{i}-r{r}', f'x-i{j}-r{r}'
+            model.add_quadratic(xi, xj, lam)
+            model.add_quadratic(y, xi, -2 * lam)
+            model.add_quadratic(y, xj, -2 * lam)
+            model.add_linear(y, 3 * lam)
+    return model
+
+
 def make_max_cost_qubo(Z_max, n_replicas, Q, U, I, c, f, v, m, alpha,
-                       additional_constraints=None):
+                       additional_constraints=None, interactions=None,
+                       interaction_penalty_scale=1.0):
     """
     Build a QUBO for the divergent design tuning problem on a maximum cost basis.
 
@@ -82,6 +138,19 @@ def make_max_cost_qubo(Z_max, n_replicas, Q, U, I, c, f, v, m, alpha,
                    Multiplier scales with n_replicas * |Q| so it dominates
                    the replica-load terms regardless of problem size.
                    This is the constraint that must never be violated.
+
+    Interactions
+    ------------
+    `interactions` maps (i, j), i < j, to a per-template list of pairwise
+    interaction benefits (see the sign convention above). Each pair gets an
+    auxiliary y_ij^r per replica, constrained to x_i^r x_j^r by a Rosenberg
+    penalty with weight lam_interaction. lam_interaction is chosen so that
+    mis-setting y can never lower the total energy, i.e. it dominates the
+    largest change that the squared load constraints can see:
+        lam_replica * (2 * R_max * D + D^2) + 1,  R_max = 4 * Z_max
+    where D is the worst-case load change summed over every load constraint
+    that contains replica r's x variables. This is conservative; lower it with
+    `interaction_penalty_scale` if the landscape becomes too stiff.
     """
     assert alpha <= 1, 'the convex combination over all probabilities must total 1'
     # Sanity check: Z_max should be achievable by a single replica
@@ -95,6 +164,7 @@ def make_max_cost_qubo(Z_max, n_replicas, Q, U, I, c, f, v, m, alpha,
         )
     if additional_constraints is None:
         additional_constraints = []
+    pairs = interaction_pairs(interactions)
 
     # Build the objective BQM: min z^(0) = sum_k 2^k z_k
     objective = create_slack_variables('z', Z_max)
@@ -108,6 +178,21 @@ def make_max_cost_qubo(Z_max, n_replicas, Q, U, I, c, f, v, m, alpha,
 
     # lam_replica: must dominate the objective range.
     lam_replica = omega(Q, U, I, c, f, n_replicas) * SAFETY_FACTOR
+
+    # Per-pair penalty weights for the x_i x_j = y_ij linking constraint.
+    # y^r appears in the baseline load constraint of replica r and, when
+    # alpha > 0, in the n_replicas - 1 failure constraints where r survives.
+    pair_lambdas = {}
+    if pairs:
+        div_base = m
+        div_fail = min(m, n_replicas - 1) if (alpha > 0 and n_replicas > 1) else m
+        n_fail_terms = (n_replicas - 1) if alpha > 0 else 0
+        for pair in pairs:
+            D = pair_gain_bound(interactions[pair], Q, U, f, div_base)
+            if n_fail_terms:
+                D += n_fail_terms * pair_gain_bound(interactions[pair], Q, U, f, div_fail)
+            pair_lambdas[pair] = interaction_penalty_scale * (
+                lam_replica * (2 * 4 * max(Z_max, 1) * D + D * D) + 1)
 
     replica_load_bqms = []
     routing_bqms = []
@@ -135,6 +220,19 @@ def make_max_cost_qubo(Z_max, n_replicas, Q, U, I, c, f, v, m, alpha,
             constraint_model.offset += -f[u] * c[u]
             for i in I:
                 constraint_model.add_linear(f'x-i{i}-r{r}', -f[u] * v[i][u])
+
+        # Pairwise interactions via y_ij^r (= x_i^r x_j^r):
+        #   -f(q)/m * u_ij^q * y_ij^r * t_q^r   (queries, quadratic)
+        #   -f(u)   * u_ij^u * y_ij^r           (updates, linear)
+        for (i, j) in pairs:
+            y = y_var(i, j, r)
+            u_ij = interactions[(i, j)]
+            for q in Q:
+                if u_ij[q]:
+                    constraint_model.add_quadratic(y, f't-q{q}-r{r}', f[q] * u_ij[q] / m)
+            for u in U:
+                if u_ij[u]:
+                    constraint_model.add_linear(y, -f[u] * u_ij[u])
 
         # Slack s^(r) in [0, Z_max] absorbs z^(0) - load_r
         for var, bias in create_slack_variables(f's-r{r}', Z_max).iter_linear():
@@ -186,6 +284,19 @@ def make_max_cost_qubo(Z_max, n_replicas, Q, U, I, c, f, v, m, alpha,
                     for i in I:
                         constraint_model.add_linear(f'x-i{i}-r{r}', -f[u] * v[i][u])
 
+                # Pairwise interactions (same y_ij^r as the baseline case)
+                for (pi, pj) in pairs:
+                    y = y_var(pi, pj, r)
+                    u_ij = interactions[(pi, pj)]
+                    for q in Q:
+                        if u_ij[q]:
+                            constraint_model.add_quadratic(
+                                y, f't-q{q}-r{r}-j{j}',
+                                f[q] * u_ij[q] / min(m, n_replicas - 1))
+                    for u in U:
+                        if u_ij[u]:
+                            constraint_model.add_linear(y, -f[u] * u_ij[u])
+
                 # Slack s^(r) in [0, Z_max] absorbs z^(0) - load_r
                 for var, bias in create_slack_variables(f's-j{j}-r{r}', Z_max).iter_linear():
                     constraint_model.add_linear(var, -bias)
@@ -232,7 +343,10 @@ def make_max_cost_qubo(Z_max, n_replicas, Q, U, I, c, f, v, m, alpha,
     for subobjective in subobjectives:
         subobjective.scale(alpha / n_replicas)
 
-    full_qubo = quicksum([objective, *subobjectives, *replica_load_bqms, *routing_bqms, *failure_bqms, *failure_routing_bqms, *additional_constraints])
+    interaction_bqm = make_interaction_penalty(pair_lambdas, n_replicas) if pairs else None
+    extra = [interaction_bqm] if interaction_bqm is not None else []
+
+    full_qubo = quicksum([objective, *subobjectives, *replica_load_bqms, *routing_bqms, *failure_bqms, *failure_routing_bqms, *additional_constraints, *extra])
 
     components = {
         'replica_load': replica_load_combined,
@@ -240,6 +354,9 @@ def make_max_cost_qubo(Z_max, n_replicas, Q, U, I, c, f, v, m, alpha,
         'lam_replica':  lam_replica,
         'lam_routing':  lam_routing,
     }
+    if interaction_bqm is not None:
+        components['interaction'] = interaction_bqm
+        components['lam_interaction'] = max(pair_lambdas.values())
     if additional_constraints:
         components['storage'] = quicksum(additional_constraints)
 
@@ -247,12 +364,19 @@ def make_max_cost_qubo(Z_max, n_replicas, Q, U, I, c, f, v, m, alpha,
 
 
 def make_total_cost_qubo(n_replicas, Q, U, I, c, f, v, m,
-                         additional_constraints=None):
+                         additional_constraints=None, interactions=None,
+                         interaction_penalty_scale=1.0):
     """
     Build a QUBO for the divergent design tuning problem on a total cost basis.
+
+    `interactions` is as for make_max_cost_qubo. Here the objective is
+    linear in the loads, so lam_interaction only has to exceed the largest
+    objective gain obtainable by mis-setting y_ij^r:
+        lam_ij = sum_q f_q |u_ij^q| / m + sum_u f_u |u_ij^u|   (+1)
     """
     if additional_constraints is None:
         additional_constraints = []
+    pairs = interaction_pairs(interactions)
 
     objective = BinaryQuadraticModel('BINARY')
     for r in range(n_replicas):
@@ -268,6 +392,23 @@ def make_total_cost_qubo(n_replicas, Q, U, I, c, f, v, m,
             for i in I:
                 objective.add_linear(f'x-i{i}-r{r}', -f[u] * v[i][u])
 
+        # Pairwise interactions via y_ij^r (= x_i^r x_j^r)
+        for (i, j) in pairs:
+            y = y_var(i, j, r)
+            u_ij = interactions[(i, j)]
+            for q in Q:
+                if u_ij[q]:
+                    objective.add_quadratic(y, f't-q{q}-r{r}', -f[q] * u_ij[q] / m)
+            for u in U:
+                if u_ij[u]:
+                    objective.add_linear(y, -f[u] * u_ij[u])
+
+    pair_lambdas = {
+        pair: interaction_penalty_scale * (pair_gain_bound(interactions[pair], Q, U, f, m) + 1)
+        for pair in pairs
+    }
+    interaction_bqm = make_interaction_penalty(pair_lambdas, n_replicas) if pairs else None
+
     lam_routing = (omega(Q, U, I, c, f, n_replicas) ** 3) * n_replicas + 1
 
     routing_bqms = []
@@ -282,13 +423,17 @@ def make_total_cost_qubo(n_replicas, Q, U, I, c, f, v, m,
         routing_bqms.append(qubo)
 
     routing_combined = quicksum(routing_bqms) if routing_bqms else BinaryQuadraticModel('BINARY')
-    full_qubo = quicksum([objective, *routing_bqms, *additional_constraints])
+    extra = [interaction_bqm] if interaction_bqm is not None else []
+    full_qubo = quicksum([objective, *routing_bqms, *additional_constraints, *extra])
 
     components = {
         'objective': objective,
         'routing':     routing_combined,
         'lam_routing': lam_routing,
     }
+    if interaction_bqm is not None:
+        components['interaction'] = interaction_bqm
+        components['lam_interaction'] = max(pair_lambdas.values())
     if additional_constraints:
         components['storage'] = quicksum(additional_constraints)
 

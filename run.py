@@ -62,7 +62,26 @@ def get_slack_value(sample, replica=0):
     return value
 
 
-def get_cost(sample, replica, baseline, benefits, n_queries, n_candidates, queries, failed=-1):
+def normalise_interactions(interactions, factor):
+    """Scale interaction benefits like the single-index benefits; drop pairs that round to zero."""
+    out = {}
+    for pair, per_template in interactions.items():
+        scaled = [int(round(x / factor)) for x in per_template]
+        if any(scaled):
+            out[pair] = scaled
+    return out
+
+
+def interaction_benefit(sample, replica, query, interactions):
+    """sum_{i<j} u_ij^q x_i^r x_j^r, evaluated on the decoded x variables (not on y)."""
+    total = 0
+    for (i, j), per_template in (interactions or {}).items():
+        if per_template[query] and sample[f'x-i{i}-r{replica}'] == 1 and sample[f'x-i{j}-r{replica}'] == 1:
+            total += per_template[query]
+    return total
+
+
+def get_cost(sample, replica, baseline, benefits, n_queries, n_candidates, queries, failed=-1, interactions=None):
     cost = 0
     def t(q, r):
         if failed == -1:
@@ -75,6 +94,7 @@ def get_cost(sample, replica, baseline, benefits, n_queries, n_candidates, queri
         for index in range(n_candidates):
             if sample[f'x-i{index}-r{replica}'] == 1:
                 cost -= benefits[index][query]
+        cost -= interaction_benefit(sample, replica, query, interactions)
     return cost
 
 def is_feasible(sample, n_queries):
@@ -131,6 +151,12 @@ def create_arguments():
                         default=80000000)
     parser.add_argument('--benefit-normalisation-factor', type=float,
                         default=100000)
+    parser.add_argument('-I', '--interactions', action='store_true',
+                        help='model first-order (pairwise) index interactions')
+    parser.add_argument('--interaction-threshold', type=float, default=0,
+                        help='drop pairwise interactions with |u| <= threshold (raw cost units)')
+    parser.add_argument('--interaction-penalty-scale', type=float, default=1.0,
+                        help='multiplier on the Rosenberg penalty weight for y = x_i x_j')
     parser.add_argument('-n', '--num-reads', type=int, default=100,
                         help='number of annealer reads')
     parser.add_argument('-d', '--dry-run', action='store_true',
@@ -152,9 +178,13 @@ def optimise(args):
     parser.get_all_columns()
     parser.extract_candidates()
 
+    interactions = None
     if args.problem:
         problem = PROBLEMS[args.problem]
         benefits = problem.benefits
+        if args.interactions:
+            # optional attribute: {(i, j): [u_ij^q for each query]}, i < j
+            interactions = getattr(problem, 'interactions', None)
         costs = problem.weights
         true_costs = costs.copy()
         baseline = problem.baseline
@@ -197,6 +227,8 @@ def optimise(args):
         print('+++ starting cost/benefit estimation')
         estimator = CostEstimator(replicas, candidates, workload, templates, n_templates)
         benefits = estimator.get_benefits()
+        if args.interactions:
+            interactions = estimator.get_interactions(args.interaction_threshold)
         costs = estimator.get_storage_costs()
         true_costs = costs.copy()
         baseline = estimator.get_baseline()
@@ -209,6 +241,8 @@ def optimise(args):
         baseline = [max(0, b // args.benefit_normalisation_factor) for b in baseline]
         costs = [max(0, c // args.cost_normalisation_factor) for c in costs]
         STORAGE_BUDGET = args.storage_budget // args.cost_normalisation_factor
+        if interactions:
+            interactions = normalise_interactions(interactions, args.benefit_normalisation_factor)
 
     # Z_max: upper bound on the maximum possible replica workload cost.
     # Using sum(baseline) is conservative (all queries on one replica, no indexes).
@@ -216,6 +250,8 @@ def optimise(args):
 
     print('- baseline:', baseline)
     print('- benefits:', benefits)
+    if args.interactions:
+        print('- interactions:', interactions)
     print('- costs:', costs)
     print('- storage budget:', STORAGE_BUDGET)
     print('- Z_max:', Z_max)
@@ -236,7 +272,9 @@ def optimise(args):
             [1 for _ in range(n_templates)],
             benefits,
             1,
-            args.alpha
+            args.alpha,
+            interactions=interactions,
+            interaction_penalty_scale=args.interaction_penalty_scale
         )
     else:
         qubo, components = make_total_cost_qubo(
@@ -248,6 +286,8 @@ def optimise(args):
             [1 for _ in range(n_templates)],
             benefits,
             1,
+            interactions=interactions,
+            interaction_penalty_scale=args.interaction_penalty_scale
         )
         objective_bqm = components['objective']
 
@@ -291,7 +331,8 @@ def optimise(args):
         read_pred_costs = []
         for r in range(len(replicas)):
             read_pred_costs.append(
-                get_cost(read.sample, r, baseline, benefits, n_templates, len(candidates), queries)
+                get_cost(read.sample, r, baseline, benefits, n_templates, len(candidates), queries,
+                         interactions=interactions)
             )
         if args.basis == 'max':
             this_cost = max(read_pred_costs)
@@ -320,6 +361,7 @@ def optimise(args):
                     1 * baseline[q] / 1 - 
                     sum(1 * benefits[i][q] / 1 * int(result.sample[f'x-i{i}-r{r}']) 
                         for i in range(len(candidates)))
+                    - interaction_benefit(result.sample, r, q, interactions)
                 )
                 for q in queries
             )
@@ -329,7 +371,7 @@ def optimise(args):
             print(f'replica {r}: z={z_val:.3f}, load={load_val:.3f}, '
                 f'slack={slack_val:.3f}, residual={residual:.3f}')
 
-    indexes, routes, pred_costs = extract_configuration(result, replicas, queries, updates, baseline, benefits, candidates, costs, true_costs, n_templates, STORAGE_BUDGET)
+    indexes, routes, pred_costs = extract_configuration(result, replicas, queries, updates, baseline, benefits, candidates, costs, true_costs, n_templates, STORAGE_BUDGET, interactions=interactions)
 
     if args.log:
         with open(args.log, 'w') as outfile:
@@ -351,7 +393,7 @@ def optimise(args):
             if args.alpha > 0:
                 for r in range(len(replicas)):
                     outfile.write(f'replica-{r}-failed\n')
-                    f_indexes, f_routes, f_pred_costs = extract_configuration(result, replicas, queries, updates, baseline, benefits, candidates, costs, true_costs, n_templates, STORAGE_BUDGET, r)
+                    f_indexes, f_routes, f_pred_costs = extract_configuration(result, replicas, queries, updates, baseline, benefits, candidates, costs, true_costs, n_templates, STORAGE_BUDGET, r, interactions=interactions)
                     idx_string = []
                     for i_r, config in enumerate(f_indexes):
                         for index in config:
@@ -398,7 +440,7 @@ def optimise(args):
               f'objective {get_objective_value(read.sample)}\t'
               f'cost {basis_fn(read_pred_costs)}')
 
-def extract_configuration(result, replicas, queries, updates, baseline, benefits, candidates, costs, true_costs, n_templates, STORAGE_BUDGET, failed=-1):
+def extract_configuration(result, replicas, queries, updates, baseline, benefits, candidates, costs, true_costs, n_templates, STORAGE_BUDGET, failed=-1, interactions=None):
     indexes = []
     routes = [-1 for _ in range(n_templates)]
     pred_costs = []
@@ -418,7 +460,7 @@ def extract_configuration(result, replicas, queries, updates, baseline, benefits
         if r == failed: continue
         space = 0
         coeff_space = 0
-        pred_cost = get_cost(result.sample, r, baseline, benefits, len(queries), len(candidates), queries, failed)
+        pred_cost = get_cost(result.sample, r, baseline, benefits, len(queries), len(candidates), queries, failed, interactions)
         pred_costs.append(pred_cost)
         print(f'- Replica {r}')
         print(f'-- Predicted query cost: {pred_cost}')
